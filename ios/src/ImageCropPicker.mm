@@ -59,6 +59,7 @@ RCT_EXPORT_MODULE(RNCImageCropPicker);
             @"writeTempFile": @YES,
             @"includeBase64": @NO,
             @"includeExif": @NO,
+            @"includeSourceURL": @YES,
             @"compressVideo": @YES,
             @"minFiles": @1,
             @"maxFiles": @5,
@@ -530,6 +531,19 @@ RCT_EXPORT_METHOD(openCropper:(NSDictionary *)options
     return @"";
 }
 
+// sourceURL is only available through a content editing input, which for very large
+// images costs several GB of memory (#2237), so it can be skipped with includeSourceURL: false.
+- (void)requestSourceURLForAsset:(PHAsset*)asset completion:(void (^)(NSURL *sourceURL))completion {
+    if (![[self.options objectForKey:@"includeSourceURL"] boolValue]) {
+        completion(nil);
+        return;
+    }
+
+    [asset requestContentEditingInputWithOptions:nil completionHandler:^(PHContentEditingInput * _Nullable contentEditingInput, NSDictionary * _Nonnull info) {
+        completion(contentEditingInput.fullSizeImageURL);
+    }];
+}
+
 - (void)qb_imagePickerController:(QBImagePickerController *)imagePickerController
           didFinishPickingAssets:(NSArray *)assets {
     
@@ -581,13 +595,11 @@ RCT_EXPORT_METHOD(openCropper:(NSDictionary *)options
                         });
                     }];
                 } else {
-                    [phAsset requestContentEditingInputWithOptions:nil completionHandler:^(PHContentEditingInput * _Nullable contentEditingInput, NSDictionary * _Nonnull info) {
+                    [self requestSourceURLForAsset:phAsset completion:^(NSURL *sourceURL) {
                         [manager
                          requestImageDataForAsset:phAsset
                          options:options
                          resultHandler:^(NSData *imageData, NSString *dataUTI, UIImageOrientation orientation, NSDictionary *info) {
-                            
-                            NSURL *sourceURL = contentEditingInput.fullSizeImageURL;
                             
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 [lock lock];
@@ -693,14 +705,13 @@ RCT_EXPORT_METHOD(openCropper:(NSDictionary *)options
                     });
                 }];
             } else {
-                [phAsset requestContentEditingInputWithOptions:nil completionHandler:^(PHContentEditingInput * _Nullable contentEditingInput, NSDictionary * _Nonnull info) {
+                [self requestSourceURLForAsset:phAsset completion:^(NSURL *sourceURL) {
                     [manager
                      requestImageDataForAsset:phAsset
                      options:options
                      resultHandler:^(NSData *imageData, NSString *dataUTI,
                                      UIImageOrientation orientation,
                                      NSDictionary *info) {
-                        NSURL *sourceURL = contentEditingInput.fullSizeImageURL;
                         NSDictionary* exif;
                         if([[self.options objectForKey:@"includeExif"] boolValue]) {
                             exif = [[CIImage imageWithData:imageData] properties];

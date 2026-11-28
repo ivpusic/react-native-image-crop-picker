@@ -169,6 +169,16 @@ declare module "react-native-image-crop-picker" {
         includeExif?: boolean;
 
         /**
+         * Include the asset's original file URL as `sourceURL` in the response.
+         * Getting it is expensive for very large images (it can use several GB of memory),
+         * so set this to false if you don't need `sourceURL`.
+         *
+         * @platform iOS only
+         * @default true
+         */
+        includeSourceURL?: boolean;
+
+        /**
          * Whether to convert photos to JPG. This will also convert any Live Photo into its JPG representation.
          *
          * @default false
