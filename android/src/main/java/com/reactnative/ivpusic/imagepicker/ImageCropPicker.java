@@ -51,10 +51,13 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 
 class ImageCropPicker implements ActivityEventListener {
     static final String NAME = "RNCImageCropPicker";
+    private static final Executor GALLERY_EXECUTOR = Executors.newSingleThreadExecutor();
 
     private static final int IMAGE_PICKER_REQUEST = 61110;
     private static final int CAMERA_PICKER_REQUEST = 61111;
@@ -79,8 +82,6 @@ class ImageCropPicker implements ActivityEventListener {
 
     private String mediaType = "any";
     private boolean multiple = false;
-    private boolean includeBase64 = false;
-    private boolean includeExif = false;
     private boolean cropping = false;
     private boolean cropperCircleOverlay = false;
     private boolean freeStyleCropEnabled = false;
@@ -106,7 +107,7 @@ class ImageCropPicker implements ActivityEventListener {
 
     private Uri mCameraCaptureURI;
     private String mCurrentMediaPath;
-    private ResultCollector resultCollector = new ResultCollector();
+    private volatile ResultCollector resultCollector = new ResultCollector();
     private Compression compression = new Compression();
     private ReactApplicationContext reactContext;
 
@@ -125,8 +126,6 @@ class ImageCropPicker implements ActivityEventListener {
     private void setConfiguration(final ReadableMap options) {
         mediaType = options.hasKey("mediaType") ? options.getString("mediaType") : "any";
         multiple = options.hasKey("multiple") && options.getBoolean("multiple");
-        includeBase64 = options.hasKey("includeBase64") && options.getBoolean("includeBase64");
-        includeExif = options.hasKey("includeExif") && options.getBoolean("includeExif");
         width = options.hasKey("width") ? options.getInt("width") : 0;
         height = options.hasKey("height") ? options.getInt("height") : 0;
         maxFiles = options.hasKey("maxFiles") ? options.getInt("maxFiles") : maxFiles;
@@ -146,6 +145,13 @@ class ImageCropPicker implements ActivityEventListener {
         cropperStatusBarLight = options.hasKey("cropperStatusBarLight") ? options.getBoolean("cropperStatusBarLight") : true;
         cropperNavigationBarLight = options.hasKey("cropperNavigationBarLight") ? options.getBoolean("cropperNavigationBarLight") : false;
         this.options = options;
+    }
+
+    private synchronized void setupSelection(ReadableMap options, Promise promise, boolean allowMultiple) {
+        setConfiguration(options);
+        ResultCollector collector = new ResultCollector();
+        collector.setup(promise, allowMultiple && multiple);
+        resultCollector = collector;
     }
 
     private void deleteRecursive(File fileOrDirectory) {
@@ -303,8 +309,7 @@ class ImageCropPicker implements ActivityEventListener {
             return;
         }
 
-        setConfiguration(options);
-        resultCollector.setup(promise, false);
+        setupSelection(options, promise, false);
 
         permissionsCheck(activity, promise, Arrays.asList(Manifest.permission.CAMERA, Manifest.permission.WRITE_EXTERNAL_STORAGE), new Callable<Void>() {
             @Override
@@ -388,8 +393,7 @@ class ImageCropPicker implements ActivityEventListener {
             return;
         }
 
-        setConfiguration(options);
-        resultCollector.setup(promise, multiple);
+        setupSelection(options, promise, true);
 
         permissionsCheck(activity, promise, Collections.singletonList(Manifest.permission.WRITE_EXTERNAL_STORAGE), new Callable<Void>() {
             @Override
@@ -408,8 +412,7 @@ class ImageCropPicker implements ActivityEventListener {
             return;
         }
 
-        setConfiguration(options);
-        resultCollector.setup(promise, false);
+        setupSelection(options, promise, false);
 
         final Uri uri = Uri.parse(options.getString("path"));
         permissionsCheck(activity, promise, Collections.singletonList(Manifest.permission.WRITE_EXTERNAL_STORAGE), new Callable<Void>() {
@@ -465,6 +468,11 @@ class ImageCropPicker implements ActivityEventListener {
     }
 
     private WritableMap getSelection(Activity activity, Uri uri, boolean isCamera) throws Exception {
+        return getSelection(activity, uri, isCamera, options, resultCollector);
+    }
+
+    private WritableMap getSelection(Activity activity, Uri uri, boolean isCamera,
+                                     ReadableMap selectionOptions, ResultCollector selectionResult) throws Exception {
         String path = resolveRealPath(activity, uri, isCamera);
         if (path == null || path.isEmpty()) {
             throw new Exception("Cannot resolve asset path.");
@@ -472,32 +480,16 @@ class ImageCropPicker implements ActivityEventListener {
 
         String mime = getMimeType(path);
         if (mime != null && mime.startsWith("video/")) {
-            getVideo(activity, uri, path, mime);
+            getVideo(activity, uri, path, mime, selectionOptions, selectionResult);
             return null;
         }
 
-        return getImage(activity, path);
+        return getImage(path, selectionOptions);
     }
 
-    private void getAsyncSelection(final Activity activity, Uri uri, boolean isCamera) throws Exception {
-        String path = resolveRealPath(activity, uri, isCamera);
-        if (path == null || path.isEmpty()) {
-            resultCollector.notifyProblem(E_NO_IMAGE_DATA_FOUND, "Cannot resolve asset path.");
-            return;
-        }
-
-        String mime = getMimeType(path);
-        if (mime != null && mime.startsWith("video/")) {
-            getVideo(activity, uri, path, mime);
-            return;
-        }
-
-        resultCollector.notifySuccess(getImage(activity, path));
-    }
-
-    private Bitmap validateVideo(Uri uri) throws Exception {
+    private Bitmap validateVideo(Activity activity, Uri uri) throws Exception {
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
-        retriever.setDataSource(reactContext.getCurrentActivity(), uri);
+        retriever.setDataSource(activity, uri);
         Bitmap bmp = retriever.getFrameAtTime();
 
         if (bmp == null) {
@@ -547,15 +539,16 @@ class ImageCropPicker implements ActivityEventListener {
         }
     }
 
-    private void getVideo(final Activity activity, final Uri sourceUri, final String path, final String mime) throws Exception {
-        validateVideo(Uri.parse(path));
+    private void getVideo(final Activity activity, final Uri sourceUri, final String path, final String mime,
+                          ReadableMap selectionOptions, ResultCollector selectionResult) throws Exception {
+        validateVideo(activity, Uri.parse(path));
         final String compressedVideoPath = getTmpDir(activity) + "/" + UUID.randomUUID().toString() + ".mp4";
 
-        new Thread(() -> compression.compressVideo(activity, options, path, compressedVideoPath, new PromiseImpl(args -> {
+        new Thread(() -> compression.compressVideo(activity, selectionOptions, path, compressedVideoPath, new PromiseImpl(args -> {
             String videoPath = (String) args[0];
 
             try {
-                Bitmap bmp = validateVideo(Uri.fromFile(new File(videoPath)));
+                Bitmap bmp = validateVideo(activity, Uri.fromFile(new File(videoPath)));
                 long modificationDate = new File(videoPath).lastModified();
                 long duration = getVideoDuration(videoPath);
                 String creationDateSeconds = getVideoCreationDateSeconds(activity, sourceUri);
@@ -572,13 +565,13 @@ class ImageCropPicker implements ActivityEventListener {
                     video.putString("creationDate", creationDateSeconds);
                 }
 
-                resultCollector.notifySuccess(video);
+                selectionResult.notifySuccess(video);
             } catch (Exception e) {
-                resultCollector.notifyProblem(E_NO_IMAGE_DATA_FOUND, e);
+                selectionResult.notifyProblem(E_NO_IMAGE_DATA_FOUND, e);
             }
         }, args -> {
             WritableNativeMap ex = (WritableNativeMap) args[0];
-            resultCollector.notifyProblem(ex.getString("code"), ex.getString("message"));
+            selectionResult.notifyProblem(ex.getString("code"), ex.getString("message"));
         }))).start();
     }
 
@@ -680,7 +673,7 @@ class ImageCropPicker implements ActivityEventListener {
         return options;
     }
 
-    private WritableMap getImage(final Activity activity, String path) throws Exception {
+    private WritableMap getImage(String path, ReadableMap selectionOptions) throws Exception {
         WritableMap image = new WritableNativeMap();
 
         if (path.startsWith("http://") || path.startsWith("https://")) {
@@ -699,7 +692,7 @@ class ImageCropPicker implements ActivityEventListener {
 
         // if compression options are provided image will be compressed. If none options is provided,
         // then original image will be returned
-        File compressedImage = compression.compressImage(this.reactContext, options, path, original);
+        File compressedImage = compression.compressImage(this.reactContext, selectionOptions, path, original);
         String compressedImagePath = compressedImage.getPath();
         BitmapFactory.Options options = validateImage(compressedImagePath);
         long modificationDate = new File(path).lastModified();
@@ -712,11 +705,11 @@ class ImageCropPicker implements ActivityEventListener {
         image.putString("modificationDate", String.valueOf(modificationDate));
         image.putString("filename", new File(path).getName());
 
-        if (includeBase64) {
+        if (selectionOptions.hasKey("includeBase64") && selectionOptions.getBoolean("includeBase64")) {
             image.putString("data", getBase64StringFromFile(compressedImagePath));
         }
 
-        if (includeExif) {
+        if (selectionOptions.hasKey("includeExif") && selectionOptions.getBoolean("includeExif")) {
             try {
                 WritableMap exif = ExifExtractor.extract(path);
                 image.putMap("exif", exif);
@@ -783,57 +776,64 @@ class ImageCropPicker implements ActivityEventListener {
         uCrop.start(activity);
     }
 
-    private void imagePickerResult(Activity activity, final int requestCode, final int resultCode, final Intent data) {
-        if (resultCode == Activity.RESULT_CANCELED) {
-            resultCollector.notifyProblem(E_PICKER_CANCELLED_KEY, E_PICKER_CANCELLED_MSG);
-        } else if (resultCode == Activity.RESULT_OK) {
-            if (multiple) {
-                ClipData clipData = data.getClipData();
-
-                try {
-                    // only one image selected
-                    if (clipData == null) {
-                        resultCollector.setWaitCount(1);
-                        getAsyncSelection(activity, data.getData(), false);
-                    } else {
-                        resultCollector.setWaitCount(clipData.getItemCount());
-                        for (int i = 0; i < clipData.getItemCount(); i++) {
-                            getAsyncSelection(activity, clipData.getItemAt(i).getUri(), false);
-                        }
-                    }
-                } catch (Exception ex) {
-                    resultCollector.notifyProblem(E_NO_IMAGE_DATA_FOUND, ex.getMessage());
-                }
-
-            } else {
-                Uri uri = data.getData();
-
-                // if the result comes in clipData format (which apparently it does in some cases)
-                if (uri == null) {
-                    ClipData clipData = data.getClipData();
-                    if (clipData != null && clipData.getItemCount() > 0) {
-                        ClipData.Item item = clipData.getItemAt(0);
-                        uri = item.getUri();
-                    }
-                }
-
-                // error out if uri is still null
-                if(uri == null) {
-                    resultCollector.notifyProblem(E_NO_IMAGE_DATA_FOUND, "Cannot resolve image url");
-                    return;
-                }
-
-                if (cropping) {
-                    startCropping(activity, uri);
-                } else {
-                    try {
-                        getAsyncSelection(activity, uri, false);
-                    } catch (Exception ex) {
-                        resultCollector.notifyProblem(E_NO_IMAGE_DATA_FOUND, ex.getMessage());
-                    }
-                }
-            }
+    private void imagePickerResult(Activity activity, int resultCode, Intent data) {
+        final ReadableMap selectionOptions;
+        final ResultCollector selectionResult;
+        final boolean selectionMultiple;
+        final boolean selectionCropping;
+        synchronized (this) {
+            selectionOptions = options;
+            selectionResult = resultCollector;
+            selectionMultiple = multiple;
+            selectionCropping = cropping;
         }
+
+        if (resultCode == Activity.RESULT_CANCELED) {
+            selectionResult.notifyProblem(E_PICKER_CANCELLED_KEY, E_PICKER_CANCELLED_MSG);
+            return;
+        }
+        if (resultCode != Activity.RESULT_OK) {
+            return;
+        }
+
+        ClipData clipData = data == null ? null : data.getClipData();
+        Uri uri = data == null ? null : data.getData();
+        List<Uri> uris = new ArrayList<>();
+        if (selectionMultiple && clipData != null) {
+            for (int i = 0; i < clipData.getItemCount(); i++) {
+                uris.add(clipData.getItemAt(i).getUri());
+            }
+        } else if (uri != null) {
+            uris.add(uri);
+        } else if (clipData != null && clipData.getItemCount() > 0) {
+            uris.add(clipData.getItemAt(0).getUri());
+        }
+
+        if (uris.isEmpty() || uris.contains(null)) {
+            selectionResult.notifyProblem(E_NO_IMAGE_DATA_FOUND, "Cannot resolve image url");
+            return;
+        }
+        if (!selectionMultiple && selectionCropping) {
+            startCropping(activity, uris.get(0));
+            return;
+        }
+
+        // Resolve paths and decode images off the activity callback thread.
+        GALLERY_EXECUTOR.execute(() -> {
+            selectionResult.setWaitCount(uris.size());
+            try {
+                for (Uri selectedUri : uris) {
+                    WritableMap result = getSelection(activity, selectedUri, false, selectionOptions, selectionResult);
+                    if (result != null) {
+                        selectionResult.notifySuccess(result);
+                    }
+                }
+            } catch (OutOfMemoryError ex) {
+                selectionResult.notifyProblem(E_LOW_MEMORY_ERROR, ex);
+            } catch (Exception ex) {
+                selectionResult.notifyProblem(E_NO_IMAGE_DATA_FOUND, ex.getMessage());
+            }
+        });
     }
 
     private void cameraPickerResult(Activity activity, final int requestCode, final int resultCode, final Intent data) {
@@ -908,7 +908,7 @@ class ImageCropPicker implements ActivityEventListener {
     public void onActivityResult(Activity activity, final int requestCode, final int resultCode, final Intent data) {
         Log.d("RESULT", "onActivityResult");
         if (requestCode == IMAGE_PICKER_REQUEST) {
-            imagePickerResult(activity, requestCode, resultCode, data);
+            imagePickerResult(activity, resultCode, data);
         } else if (requestCode == CAMERA_PICKER_REQUEST) {
             cameraPickerResult(activity, requestCode, resultCode, data);
         } else if (requestCode == UCrop.REQUEST_CROP) {
