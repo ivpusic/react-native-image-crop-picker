@@ -471,8 +471,8 @@ class ImageCropPicker implements ActivityEventListener {
         return getSelection(activity, uri, isCamera, options, resultCollector);
     }
 
-    WritableMap getSelection(Activity activity, Uri uri, boolean isCamera,
-                             ReadableMap selectionOptions, ResultCollector selectionResult) throws Exception {
+    private WritableMap getSelection(Activity activity, Uri uri, boolean isCamera,
+                                     ReadableMap selectionOptions, ResultCollector selectionResult) throws Exception {
         String path = resolveRealPath(activity, uri, isCamera);
         if (path == null || path.isEmpty()) {
             throw new Exception("Cannot resolve asset path.");
